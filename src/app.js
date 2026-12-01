@@ -13,6 +13,8 @@ import { checkGiveaways } from './services/giveawayService.js';
 import { loadCommands, registerCommands as registerSlashCommands } from './handlers/loaders/commandLoader.js';
 import { runSafeTask, handleTaskError, ErrorCodes } from './utils/errorHandler.js';
 import { initializeMusic } from './services/music/riffySetup.js';
+import { checkMangaUpdates } from './services/mangaTrackerService.js';
+import { checkRegressor } from './services/regressorTrackerService.js';
 import { shutdownMusic } from './services/music/playerHandler.js';
 import pkg from '../package.json' with { type: 'json' };
 import { EXPECTED_SCHEMA_VERSION, EXPECTED_SCHEMA_LABEL } from './config/database/schemaVersion.js';
@@ -250,6 +252,8 @@ class RegressionSocietyBot extends Client {
   setupCronJobs() {
     cron.schedule('* * * * *', runSafeTask('giveaway_check', () => checkGiveaways(this)));
     cron.schedule('*/15 * * * *', runSafeTask('counter_update', () => this.updateAllCounters()));
+    cron.schedule('*/2 * * * *', runSafeTask('regressor_check', () => checkRegressor(this)));
+    cron.schedule('*/5 * * * *', runSafeTask('manga_check', () => checkMangaUpdates(this)));
   }
 
   async updateAllCounters() {
