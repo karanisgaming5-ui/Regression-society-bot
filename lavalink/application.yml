@@ -21,7 +21,15 @@ plugins:
     allowSearch: true
     allowDirectVideoIds: true
     allowDirectPlaylistIds: true
+    # YouTube blocks most datacenter IPs. If playback fails with "sign in to confirm
+    # you're not a bot", enable oauth once (watch the Lavalink logs for the login code)
+    # and/or set a poToken. Use a throwaway Google account, never your main one.
+    oauth:
+      enabled: ${YOUTUBE_OAUTH_ENABLED:false}
+      refreshToken: "${YOUTUBE_OAUTH_REFRESH_TOKEN:}"
+      skipInitialization: ${YOUTUBE_OAUTH_SKIP_INIT:false}
     clients:
       - MUSIC
-      - ANDROID_TESTSUITE
+      - TVHTML5EMBEDDED
+      - ANDROID_VR
       - WEB
