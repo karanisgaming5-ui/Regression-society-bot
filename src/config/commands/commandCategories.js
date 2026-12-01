@@ -10,6 +10,7 @@ export const CATEGORY_ICONS = {
   JoinToCreate: '🔌',
   Leveling: '📊',
   Logging: '📝',
+  Manga: '📚',
   Moderation: '🛡️',
   Music: '🎵',
   Reaction_roles: '🎭',
