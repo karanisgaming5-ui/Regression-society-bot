@@ -13,6 +13,7 @@ import {
     getQueuePageSize,
 } from './musicEmbeds.js';
 import { refreshPlayerMessage } from './playerHandler.js';
+import { getSpotifyTracks, isSpotifyLink, MAX_SPOTIFY_TRACKS } from './spotify.js';
 
 const PLAYER_CONNECT_TIMEOUT_MS = 12_000;
 
@@ -236,35 +237,138 @@ export async function joinVoiceChannel(client, interaction) {
     );
 }
 
+async function addResolvedPlaylist(player, tracks, requester, name = 'Playlist') {
+    const usable = (tracks || []).slice(0, MAX_SPOTIFY_TRACKS);
+    if (!usable.length) throw new TitanBotError('Empty playlist', ErrorTypes.USER_INPUT, 'No playable tracks were found in that playlist.');
+    let added = 0;
+    let skipped = 0;
+    for (const track of usable) {
+        track.info.requester = requester;
+        if (isDuplicateTrack(player, track)) { skipped += 1; continue; }
+        player.queue.add(track);
+        added += 1;
+        // Start the first song immediately; don't wait for the rest of the queue to be built.
+        if (added === 1 && !player.playing && !player.paused) await startPlayback(player);
+    }
+    return { added, skipped, total: usable.length, name };
+}
+
+async function importSpotifyPlaylist(client, interaction, query, player) {
+    const guildData = getGuildMusicData(interaction.guild.id);
+    // Start the Lavalink full-playlist request and Spotify's public tracklist fetch in parallel.
+    // The first song can then start from the public tracklist without waiting for the full resolver.
+    const directPromise = Promise.race([
+        resolveWithFallback(client, query, interaction.user).catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
+    ]);
+    const embedPromise = getSpotifyTracks(query).then((playlist) => ({ ok: true, playlist })).catch((error) => ({ ok: false, error }));
+    const firstOutcome = await Promise.race([
+        directPromise.then((result) => ({ type: 'direct', result })),
+        embedPromise.then((result) => ({ type: 'embed', result })),
+    ]);
+
+    // A complete Lavalink playlist wins immediately; this also supports private
+    // playlists when the configured node has Spotify source access.
+    if (firstOutcome.type === 'direct' && firstOutcome.result && ['playlist', 'PLAYLIST_LOADED'].includes(firstOutcome.result.loadType) && firstOutcome.result.tracks?.length) {
+        const imported = await addResolvedPlaylist(player, firstOutcome.result.tracks, interaction.user, firstOutcome.result.playlistInfo?.name || 'Spotify playlist');
+        return { embed: successEmbed('Spotify playlist added', `**${imported.name}**\nStarted playback immediately and added ${imported.added} of ${imported.total} tracks${imported.skipped ? `; skipped ${imported.skipped} duplicates` : ''}.`) };
+    }
+
+    let embedResult = firstOutcome.type === 'embed' ? firstOutcome.result : await embedPromise;
+    if (!embedResult.ok) {
+        const direct = await directPromise;
+        if (direct && ['playlist', 'PLAYLIST_LOADED'].includes(direct.loadType) && direct.tracks?.length) {
+            const imported = await addResolvedPlaylist(player, direct.tracks, interaction.user, direct.playlistInfo?.name || 'Spotify playlist');
+            return { embed: successEmbed('Spotify playlist added', `**${imported.name}**\nStarted playback immediately and added ${imported.added} of ${imported.total} tracks${imported.skipped ? `; skipped ${imported.skipped} duplicates` : ''}.`) };
+        }
+        throw embedResult.error;
+    }
+    const playlist = embedResult.playlist;
+    const queries = playlist.queries.slice(0, MAX_SPOTIFY_TRACKS);
+    if (!queries.length) throw new TitanBotError('Empty Spotify playlist', ErrorTypes.USER_INPUT, 'Spotify did not provide any playable tracks for that playlist.');
+
+    const firstResult = await resolveWithFallback(client, queries[0], interaction.user);
+    const firstTrack = firstResult?.tracks?.[0];
+    if (!firstTrack) throw new TitanBotError('First track unavailable', ErrorTypes.USER_INPUT, 'I could read the playlist, but could not find a playable first song.');
+    firstTrack.info.requester = interaction.user;
+    if (!isDuplicateTrack(player, firstTrack)) {
+        player.queue.add(firstTrack);
+        if (!player.playing && !player.paused) await startPlayback(player);
+    }
+
+    const remaining = queries.slice(1);
+    guildData.pendingImports = (guildData.pendingImports || 0) + 1;
+    void (async () => {
+        // If the Lavalink Spotify source returns a complete playlist, use that result
+        // (which can include more than the public embed's visible track window).
+        const direct = await directPromise;
+        if (direct && ['playlist', 'PLAYLIST_LOADED'].includes(direct.loadType) && direct.tracks?.length) {
+            await addResolvedPlaylist(player, direct.tracks, interaction.user, direct.playlistInfo?.name || playlist.name);
+            return;
+        }
+
+        let cursor = 0;
+        const concurrency = 4;
+        while (cursor < remaining.length) {
+            const batch = remaining.slice(cursor, cursor + concurrency);
+            cursor += batch.length;
+            const resolved = await Promise.all(batch.map(async (songQuery) => {
+                try {
+                    const result = await resolveWithFallback(client, songQuery, interaction.user);
+                    return result?.tracks?.[0] || null;
+                } catch (error) {
+                    console.warn('[Music] Spotify playlist track resolution failed:', error?.message || error);
+                    return null;
+                }
+            }));
+            for (const track of resolved) {
+                if (!track) continue;
+                track.info.requester = interaction.user;
+                if (!isDuplicateTrack(player, track)) player.queue.add(track);
+            }
+        }
+    })().catch((error) => console.error('[Music] Spotify background queue import failed:', error)).finally(async () => {
+        guildData.pendingImports = Math.max(0, (guildData.pendingImports || 1) - 1);
+        if (!guildData.pendingImports && player.queue.length && !player.playing && !player.paused && !player.current) {
+            try { await startPlayback(player); } catch (error) { console.error('[Music] Could not resume Spotify queue:', error); }
+        }
+    });
+
+    return { embed: successEmbed('Spotify playlist started', `**${playlist.name}**\n▶ Started **${firstTrack.info.title}**. The remaining ${remaining.length} track(s) are being added to the queue in the background. The full available tracklist is being imported in order; unavailable tracks are skipped.`) };
+}
+
+export async function addQueryToQueue(client, interaction, query) {
+    const { player } = await ensurePlayer(client, interaction);
+    const result = await resolveWithFallback(client, query, interaction.user);
+    const track = result?.tracks?.[0];
+    if (!track) throw new TitanBotError('No results', ErrorTypes.USER_INPUT, 'No playable track was found.');
+    track.info.requester = interaction.user;
+    if (isDuplicateTrack(player, track)) {
+        throw new TitanBotError('Duplicate track', ErrorTypes.USER_INPUT, `**${track.info.title}** is already playing or queued.`);
+    }
+    const startNow = !player.playing && !player.paused && !player.current;
+    player.queue.add(track);
+    if (startNow) await startPlayback(player);
+    return { track, started: startNow };
+}
+
 export async function playQuery(client, interaction, query) {
     const { player, guildData } = await ensurePlayer(client, interaction);
+
+    if (isSpotifyLink(query) && /playlist|album/i.test(query)) {
+        return importSpotifyPlaylist(client, interaction, query, player);
+    }
 
     const result = await resolveWithFallback(client, query, interaction.user);
 
     const { loadType, tracks, playlistInfo } = result;
 
     if (loadType === 'playlist' || loadType === 'PLAYLIST_LOADED') {
-        let added = 0;
-        let skipped = 0;
-
-        for (const track of tracks) {
-            track.info.requester = interaction.user;
-            if (isDuplicateTrack(player, track)) {
-                skipped += 1;
-                continue;
-            }
-            player.queue.add(track);
-            added += 1;
-        }
-
-        if (!player.playing && !player.paused) {
-            await startPlayback(player);
-        }
-
+        const playlist = await addResolvedPlaylist(player, tracks, interaction.user, playlistInfo?.name || 'Playlist');
         return {
             embed: successEmbed(
                 'Playlist Added',
-                `**${playlistInfo?.name || 'Playlist'}**\nAdded ${added} of ${tracks.length} track(s).${skipped ? ` Skipped ${skipped} duplicate(s).` : ''}`,
+                `**${playlist.name}**\nAdded ${playlist.added} of ${playlist.total} track(s).${playlist.skipped ? ` Skipped ${playlist.skipped} duplicate(s).` : ''}`,
             ),
         };
     }
@@ -351,6 +455,7 @@ export async function stopPlayback(client, interaction) {
     }
 
     guildData.stopConfirmPending = null;
+    guildData.suppressContinuation = true;
     await destroyPlayerSession(client, interaction.guild.id, player, guildData);
     return successEmbed('Stopped', 'Playback stopped and the queue was cleared.');
 }
@@ -539,35 +644,6 @@ export async function clearQueue(client, interaction) {
     return successEmbed('Queue Cleared', 'All queued tracks were removed.');
 }
 
-export async function setAutoplay(client, interaction, enabled) {
-    const player = getPlayer(client, interaction.guild.id);
-    if (player) {
-        assertCanControl(interaction.member, player);
-    }
-
-    const guildData = getGuildMusicData(interaction.guild.id);
-    guildData.autoplay = Boolean(enabled);
-    await refreshPlayerMessage(client, interaction.guild.id);
-
-    return successEmbed(
-        'Autoplay Updated',
-        enabled
-            ? 'Autoplay is enabled. When the queue ends, the player will ask Lavalink for related music if the active source supports it.'
-            : 'Autoplay is disabled. Playback will stop when the queue ends.',
-    );
-}
-
-export async function setTwentyFourSeven(client, interaction, enabled) {
-    const guildData = getGuildMusicData(interaction.guild.id);
-    guildData.twentyFourSeven = enabled;
-    return successEmbed(
-        '24/7 Mode',
-        enabled
-            ? '24/7 mode enabled. The bot will stay in the voice channel when the queue ends.'
-            : '24/7 mode disabled. The bot will leave after 30 seconds of idle time.',
-    );
-}
-
 export function buildNowPlayingReply(client, guildId) {
     const player = getPlayer(client, guildId);
     if (!player?.current) {
@@ -605,6 +681,7 @@ export async function destroyPlayerSession(client, guildId, player, guildData, {
 
     guildData.previousTracks = [];
     guildData.stopConfirmPending = null;
+    if (!forceDisconnect) guildData.suppressContinuation = true;
     guildData.autoPaused = false;
     guildData.queuePages?.clear();
 
@@ -626,9 +703,7 @@ export async function destroyPlayerSession(client, guildId, player, guildData, {
     if (player) {
         player.queue.clear();
         player.stop();
-        if (forceDisconnect || !guildData.twentyFourSeven) {
-            player.destroy();
-        }
+        if (forceDisconnect) player.destroy();
     }
 }
 

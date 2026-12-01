@@ -8,7 +8,6 @@ import {
 } from './musicEmbeds.js';
 
 const UPDATE_INTERVAL_MS = 15 * 1000;
-const IDLE_DISCONNECT_MS = 30 * 1000;
 
 async function editOrSendPlayerMessage(client, guildData, channelId, embed, components) {
     const channel = client.channels.cache.get(channelId);
@@ -64,6 +63,67 @@ function startUpdateInterval(client, guildId) {
     guildData.updateInterval = setInterval(() => {
         refreshPlayerMessage(client, guildId);
     }, UPDATE_INTERVAL_MS);
+}
+
+function trackIdentity(track) {
+    const info = track?.info || {};
+    return String(info.uri || `${info.title || ''}|${info.author || ''}`).toLowerCase();
+}
+
+async function continueWithSimilarTrack(client, player, guildData) {
+    if (guildData.suppressContinuation || guildData.continuationInFlight || guildData.pendingImports > 0) return false;
+    const last = player.current || player.previous || guildData.previousTracks.at(-1);
+    const info = last?.info || {};
+    const title = String(info.title || '').trim();
+    const artist = String(info.author || '').trim();
+    if (!title || !artist) return false;
+
+    guildData.continuationInFlight = true;
+    const recent = new Set([
+        ...(guildData.previousTracks || []).map(trackIdentity),
+        ...(guildData.recentTrackUris || []),
+        trackIdentity(last),
+    ]);
+    // Deliberately use narrow artist/title-based searches. If the source cannot
+    // establish a related result, stay idle rather than inserting unrelated music.
+    const queries = [
+        `${artist} songs similar to ${title}`,
+        `${artist} related songs`,
+        `${title} ${artist} similar music`,
+    ];
+    try {
+        for (const query of queries) {
+            let result;
+            try { result = await resolveWithFallback(client, query, info.requester); }
+            catch { continue; }
+            const candidates = result?.tracks || [];
+            const candidate = candidates.find((track) => {
+                const candidateInfo = track?.info || {};
+                const identity = trackIdentity(track);
+                if (!candidateInfo.title || recent.has(identity)) return false;
+                const candidateArtist = String(candidateInfo.author || '').toLowerCase();
+                const sourceArtist = artist.toLowerCase();
+                const sameArtist = candidateArtist && sourceArtist
+                    && (candidateArtist.includes(sourceArtist) || sourceArtist.includes(candidateArtist));
+                const sourceGenres = new Set([...(info.genres || []), info.genre].filter(Boolean).map(value => String(value).toLowerCase()));
+                const candidateGenres = [...(candidateInfo.genres || []), candidateInfo.genre].filter(Boolean).map(value => String(value).toLowerCase());
+                const sharedGenre = candidateGenres.some(genre => sourceGenres.has(genre));
+                const sourceStyles = new Set([...(info.styles || []), info.style, ...(info.tags || [])].filter(Boolean).map(value => String(value).toLowerCase()));
+                const candidateStyles = [...(candidateInfo.styles || []), candidateInfo.style, ...(candidateInfo.tags || [])].filter(Boolean).map(value => String(value).toLowerCase());
+                const sharedStyle = candidateStyles.some(style => sourceStyles.has(style));
+                const languageMatches = !info.language || !candidateInfo.language || String(info.language).toLowerCase() === String(candidateInfo.language).toLowerCase();
+                return (sameArtist || sharedGenre || sharedStyle) && languageMatches;
+            });
+            if (!candidate) continue;
+            candidate.info.requester = info.requester;
+            player.queue.add(candidate);
+            if (!player.playing && !player.paused && !player.current) await player.play();
+            return true;
+        }
+    } finally {
+        guildData.continuationInFlight = false;
+    }
+    return false;
 }
 
 export function setupPlayerHandler(client) {
@@ -130,8 +190,11 @@ export function setupPlayerHandler(client) {
                 player.setLoop(guildData.loop);
             }
 
+            guildData.suppressContinuation = false;
             if (player.previous) {
                 guildData.previousTracks.push(player.previous);
+                guildData.recentTrackUris.add(trackIdentity(player.previous));
+                if (guildData.recentTrackUris.size > 40) guildData.recentTrackUris.delete(guildData.recentTrackUris.values().next().value);
                 if (guildData.previousTracks.length > 20) {
                     guildData.previousTracks.shift();
                 }
@@ -157,10 +220,15 @@ export function setupPlayerHandler(client) {
             const guildData = getGuildMusicData(player.guildId);
             clearUpdateInterval(guildData);
 
-            if (guildData.autoplay) {
-                player.autoplay(player);
+            // Explicit /music stop and session cleanup must never invoke continuation.
+            if (guildData.suppressContinuation) {
+                guildData.suppressContinuation = false;
                 return;
             }
+            if (guildData.pendingImports > 0) return;
+
+            const continued = await continueWithSimilarTrack(client, player, guildData);
+            if (continued) return;
 
             if (guildData.playerMessageId && guildData.playerChannelId) {
                 try {
@@ -175,23 +243,8 @@ export function setupPlayerHandler(client) {
                 guildData.playerMessageId = null;
                 guildData.playerChannelId = null;
             }
-
-            if (!guildData.twentyFourSeven) {
-                if (guildData.idleTimeout) {
-                    clearTimeout(guildData.idleTimeout);
-                }
-                guildData.idleTimeout = setTimeout(() => {
-                    try {
-                        const currentPlayer = client.riffy.players.get(player.guildId);
-                        if (currentPlayer && !currentPlayer.playing && !currentPlayer.paused && !currentPlayer.current) {
-                            currentPlayer.destroy();
-                        }
-                    } catch {
-                        // player already destroyed
-                    }
-                    guildData.idleTimeout = null;
-                }, IDLE_DISCONNECT_MS);
-            }
+            // Keep the voice connection alive while idle. Only /leave or Discord's
+            // own forced disconnect should destroy the player.
         } catch (error) {
             logger.error('Music queueEnd error:', error);
         }
@@ -216,6 +269,7 @@ export function setupPlayerHandler(client) {
         guildData.playerMessageId = null;
         guildData.playerChannelId = null;
         guildData.previousTracks = [];
+        guildData.recentTrackUris?.clear();
         guildData.autoPaused = false;
         if (guildData.idleTimeout) {
             clearTimeout(guildData.idleTimeout);

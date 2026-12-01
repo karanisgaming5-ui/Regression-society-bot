@@ -4,17 +4,19 @@ export class GuildMusicData {
     constructor() {
         this.playerMessageId = null;
         this.playerChannelId = null;
-        this.autoplay = false;
         this.loop = 'none';
         this.volume = 75;
         this.shuffle = false;
         this.previousTracks = [];
-        this.twentyFourSeven = false;
         this.queuePages = new Map();
         this.updateInterval = null;
         this.idleTimeout = null;
         this.autoPaused = false;
         this.stopConfirmPending = null;
+        this.suppressContinuation = false;
+        this.continuationInFlight = false;
+        this.pendingImports = 0;
+        this.recentTrackUris = new Set();
     }
 }
 
