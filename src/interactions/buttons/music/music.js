@@ -15,6 +15,10 @@ const buttonIds = [
     MUSIC_BUTTON_IDS.QUEUE_PREV,
     MUSIC_BUTTON_IDS.QUEUE_NEXT,
     MUSIC_BUTTON_IDS.QUEUE_LAST,
+    'liked_play',
+    'liked_add',
+    'liked_prev',
+    'liked_next',
 ];
 
 export default buttonIds.map((name) => ({
