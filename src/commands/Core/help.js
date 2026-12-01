@@ -26,6 +26,7 @@ const CATEGORY_ICONS = {
     Core: "ℹ️",
     Moderation: "🛡️",
     Music: "🎵",
+    Manga: "📚",
     Community: "👥",
     Fun: "🎮",
     Leveling: "📊",
