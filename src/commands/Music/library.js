@@ -1,4 +1,4 @@
-import { SlashCommandBuilder, EmbedBuilder, MessageFlags } from 'discord.js';
+import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } from 'discord.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 import { playQuery, replyMusicSuccess } from '../../services/music/musicActions.js';
 import {
@@ -18,8 +18,63 @@ function formatDuration(ms) {
 }
 
 function libraryEmbed(title, description) {
-    return new EmbedBuilder().setColor(0x5865f2).setTitle(title).setDescription(description).setFooter({ text: 'Regression Society • Personal music library' }).setTimestamp();
+    return new EmbedBuilder().setColor(0x5865f2).setTitle(title).setDescription(description).setFooter({ text: 'REGRESSION SOCIETY  •  MUSIC LIBRARY' }).setTimestamp();
 }
+
+const BROWSE_PAGE_SIZE = 10;
+
+function buildLibraryBrowsePayload(tracks, requestedPage, userId) {
+    const page = getLibraryPage(tracks, requestedPage, BROWSE_PAGE_SIZE);
+    const description = page.items.length
+        ? page.items.map((track, index) => {
+            const number = (page.page - 1) * BROWSE_PAGE_SIZE + index + 1;
+            return `**${String(number).padStart(2, '0')}  ${track.title}**\n🎵 ${track.author}  ·  ${formatDuration(track.length)}`;
+        }).join('\n\n')
+        : 'Your library is empty. Save a song with `/library save` and it will appear here.';
+
+    const embed = new EmbedBuilder()
+        .setColor(0x5865f2)
+        .setAuthor({ name: 'REGRESSION SOCIETY  /  YOUR COLLECTION' })
+        .setTitle(`Music Library  ·  ${page.total} saved`)
+        .setDescription(description)
+        .setFooter({ text: `PAGE ${page.page} OF ${page.totalPages}  •  PLAY OR QUEUE ANY TRACK BELOW` })
+        .setTimestamp();
+
+    if (page.items[0]?.artworkUrl) embed.setThumbnail(page.items[0].artworkUrl);
+
+    // Discord allows at most 5 action rows and 5 buttons per row.
+    // Pack 20 song actions into four rows, leaving the fifth for pagination.
+    const songButtons = page.items.flatMap((track, index) => {
+        const number = (page.page - 1) * BROWSE_PAGE_SIZE + index + 1;
+        const label = String(number).padStart(2, '0');
+        return [
+            new ButtonBuilder()
+                .setCustomId(`library_play:${userId}:${track.id}`)
+                .setLabel(`Play ${label}`)
+                .setEmoji('▶️')
+                .setStyle(ButtonStyle.Primary),
+            new ButtonBuilder()
+                .setCustomId(`library_add:${userId}:${track.id}`)
+                .setLabel(`Queue ${label}`)
+                .setEmoji('➕')
+                .setStyle(ButtonStyle.Secondary),
+        ];
+    });
+    const components = [];
+    for (let index = 0; index < songButtons.length; index += 5) {
+        components.push(new ActionRowBuilder().addComponents(...songButtons.slice(index, index + 5)));
+    }
+
+    if (page.totalPages > 1) {
+        components.push(new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`library_prev:${userId}:${page.page}`).setLabel('Previous').setEmoji('◀️').setStyle(ButtonStyle.Secondary).setDisabled(page.page <= 1),
+            new ButtonBuilder().setCustomId(`library_next:${userId}:${page.page}`).setLabel('Next').setEmoji('▶️').setStyle(ButtonStyle.Secondary).setDisabled(page.page >= page.totalPages),
+        ));
+    }
+    return { embeds: [embed], components };
+}
+
+export { buildLibraryBrowsePayload };
 
 export default {
     slashOnly: true,
@@ -31,6 +86,9 @@ export default {
             .setName('save')
             .setDescription('Save the currently playing song or search for a song to save')
             .addStringOption((opt) => opt.setName('query').setDescription('Song title or artist (leave empty to save the current song)').setMaxLength(200)))
+        .addSubcommand((sub) => sub
+            .setName('browse')
+            .setDescription('Open your clickable music library') )
         .addSubcommand((sub) => sub
             .setName('list')
             .setDescription('Browse your saved songs')
@@ -63,6 +121,11 @@ export default {
                 ? `Saved **${result.track.title}** — ${result.track.author} to your library.`
                 : `**${result.track.title}** is already in your library.`;
             return InteractionHelper.safeEditReply(interaction, { embeds: [libraryEmbed(result.saved ? 'Song saved' : 'Already saved', message)] });
+        }
+
+        if (action === 'browse') {
+            const tracks = await getLibraryTracks(client, userId);
+            return InteractionHelper.safeEditReply(interaction, buildLibraryBrowsePayload(tracks, 1, userId));
         }
 
         if (action === 'list') {
