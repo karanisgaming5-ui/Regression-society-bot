@@ -223,19 +223,42 @@ export function setupPlayerHandler(client) {
         }
     });
 
+    const triedFallback = new Set();
+
     client.riffy.on('trackError', async (player, track, payload) => {
-        logger.error(`Track error in ${player.guildId} for "${track?.info?.title}":`, payload?.error || payload);
+        const reason = payload?.exception?.message || payload?.error || 'unknown error';
+        logger.error(`Track error in ${player.guildId} for "${track?.info?.title}" on node ${player.node?.name}: ${reason}`);
         const guildData = getGuildMusicData(player.guildId);
-        if (guildData.playerChannelId) {
-            const channel = client.channels.cache.get(guildData.playerChannelId);
-            if (channel) {
-                channel.send(`Failed to play **${track?.info?.title || 'track'}**. Skipping...`).catch(() => null);
+        const channel = guildData.playerChannelId ? client.channels.cache.get(guildData.playerChannelId) : null;
+
+        // YouTube often blocks Lavalink servers. Retry the same song on SoundCloud once.
+        const key = `${player.guildId}:${track?.info?.identifier || track?.info?.title}`;
+        if (track?.info?.title && !triedFallback.has(key) && client.riffy.resolve) {
+            triedFallback.add(key);
+            if (triedFallback.size > 200) triedFallback.clear();
+            try {
+                const res = await client.riffy.resolve({
+                    query: `${track.info.title} ${track.info.author || ''}`.trim(),
+                    source: 'scsearch',
+                    requester: track.info.requester,
+                });
+                const alt = res?.tracks?.[0];
+                if (alt) {
+                    alt.info.requester = track.info.requester;
+                    player.queue.unshift(alt);
+                    channel?.send(`YouTube failed for **${track.info.title}** (${reason}). Trying SoundCloud instead...`).catch(() => null);
+                    if (!player.playing) player.play();
+                    return;
+                }
+            } catch (error) {
+                logger.warn(`SoundCloud fallback failed: ${error.message}`);
             }
         }
+        channel?.send(`Failed to play **${track?.info?.title || 'track'}**: ${reason}`).catch(() => null);
     });
 
     client.riffy.on('trackStuck', async (player, track, payload) => {
-        logger.warn(`Track stuck in ${player.guildId} for "${track?.info?.title}" (${payload?.thresholdMs}ms)`);
+        logger.warn(`Track stuck on node ${player.node?.name} in ${player.guildId} for "${track?.info?.title}" (${payload?.thresholdMs}ms)`);
     });
 }
 

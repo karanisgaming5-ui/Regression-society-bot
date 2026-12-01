@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
-import { getPlayer } from './musicActions.js';
+import { getPlayer, resolveWithFallback } from './musicActions.js';
 
 const KEY_PREFIX = (userId) => `temp:music:library:${userId}:`;
 
@@ -43,7 +43,7 @@ export async function resolveTrackForLibrary(client, interaction, query) {
     if (!client.riffy) {
         throw new TitanBotError('Music unavailable', ErrorTypes.CONFIGURATION, 'Music is not configured right now.');
     }
-    const result = await client.riffy.resolve({ query, requester: interaction.user });
+    const result = await resolveWithFallback(client, query, interaction.user);
     const tracks = result?.tracks || [];
     if (!tracks.length || !['search', 'track', 'SEARCH_RESULT', 'TRACK_LOADED'].includes(result.loadType)) {
         throw new TitanBotError('No track found', ErrorTypes.USER_INPUT, 'I could not find a single playable track for that search.');

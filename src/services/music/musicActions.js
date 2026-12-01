@@ -79,7 +79,7 @@ async function waitForPlayerConnection(player) {
         throw new TitanBotError(
             'Voice connection failed',
             ErrorTypes.CONFIGURATION,
-            'Could not connect to the voice channel. Ensure Lavalink is online, the bot has Connect and Speak permissions, then try again.',
+            `Could not get audio flowing through Lavalink node **${player.node?.name || 'unknown'}**. The node may be down or too old for Discord's required voice encryption (DAVE). Try again, or switch to your own up-to-date Lavalink node.`,
         );
     }
 }
@@ -146,6 +146,48 @@ export async function ensurePlayer(client, interaction) {
     return { player, guildData };
 }
 
+
+const EMPTY_LOAD_TYPES = new Set(['empty', 'error', 'NO_MATCHES', 'LOAD_FAILED']);
+const FALLBACK_SOURCES = ['ytsearch', 'scsearch'];
+
+/**
+ * Resolve a query; if the default source (YouTube Music) finds nothing or the node
+ * errors (very common on public/free Lavalink nodes), retry other sources.
+ */
+export async function resolveWithFallback(client, query, requester) {
+    const isUrl = /^https?:\/\//i.test(query);
+    let result = null;
+    let lastError = null;
+
+    try {
+        result = await client.riffy.resolve({ query, requester });
+    } catch (error) {
+        lastError = error;
+    }
+
+    if (!isUrl && (!result || EMPTY_LOAD_TYPES.has(result.loadType) || !result.tracks?.length)) {
+        for (const source of FALLBACK_SOURCES) {
+            try {
+                const retry = await client.riffy.resolve({ query, source, requester });
+                if (retry && !EMPTY_LOAD_TYPES.has(retry.loadType) && retry.tracks?.length) {
+                    return retry;
+                }
+            } catch (error) {
+                lastError = error;
+            }
+        }
+    }
+
+    if (!result) {
+        throw new TitanBotError(
+            'Search failed',
+            ErrorTypes.CONFIGURATION,
+            `The music node failed to search (${lastError?.message || 'no response'}). Try again, or use a different Lavalink node.`,
+        );
+    }
+    return result;
+}
+
 function isDuplicateTrack(player, track) {
     const uri = track?.info?.uri;
     if (!uri) {
@@ -197,10 +239,7 @@ export async function joinVoiceChannel(client, interaction) {
 export async function playQuery(client, interaction, query) {
     const { player, guildData } = await ensurePlayer(client, interaction);
 
-    const result = await client.riffy.resolve({
-        query,
-        requester: interaction.user,
-    });
+    const result = await resolveWithFallback(client, query, interaction.user);
 
     const { loadType, tracks, playlistInfo } = result;
 
