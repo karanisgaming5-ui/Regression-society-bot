@@ -12,8 +12,6 @@ import {
     removeFromQueue,
     moveInQueue,
     clearQueue,
-    setTwentyFourSeven,
-    setAutoplay,
     leaveVoiceChannel,
     replyMusicSuccess,
 } from '../../services/music/musicActions.js';
@@ -95,22 +93,6 @@ export default {
         )
         .addSubcommand((sub) =>
             sub.setName('leave').setDescription('Disconnect the bot from the voice channel'),
-        )
-        .addSubcommand((sub) =>
-            sub
-                .setName('autoplay')
-                .setDescription('Play related music automatically when the queue ends')
-                .addBooleanOption((opt) =>
-                    opt.setName('enabled').setDescription('Enable or disable autoplay').setRequired(true),
-                ),
-        )
-        .addSubcommand((sub) =>
-            sub
-                .setName('247')
-                .setDescription('Toggle 24/7 mode (stay in voice channel when idle)')
-                .addBooleanOption((opt) =>
-                    opt.setName('enabled').setDescription('Enable or disable 24/7 mode').setRequired(true),
-                ),
         ),
 
     async execute(interaction, config, client) {
@@ -180,16 +162,6 @@ export default {
             }
             case 'leave': {
                 const embed = await leaveVoiceChannel(client, interaction);
-                await replyMusicSuccess(interaction, embed);
-                break;
-            }
-            case 'autoplay': {
-                const embed = await setAutoplay(client, interaction, interaction.options.getBoolean('enabled'));
-                await replyMusicSuccess(interaction, embed);
-                break;
-            }
-            case '247': {
-                const embed = await setTwentyFourSeven(client, interaction, interaction.options.getBoolean('enabled'));
                 await replyMusicSuccess(interaction, embed);
                 break;
             }
