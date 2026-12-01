@@ -14,8 +14,32 @@ import { canControlMusic, VOICE_CHANNEL_DENIAL } from '../services/music/permiss
 import { refreshPlayerMessage } from '../services/music/playerHandler.js';
 import { MUSIC_BUTTON_IDS } from '../services/music/musicEmbeds.js';
 import { replyUserError, ErrorTypes } from '../utils/errorHandler.js';
+import { getLibraryTracks } from '../services/music/musicLibrary.js';
+import { playQuery, addQueryToQueue } from '../services/music/musicActions.js';
+import { buildLikedPayload } from '../commands/Music/liked.js';
 
-async function handleMusicButton(interaction, client) {
+async function handleMusicButton(interaction, client, args = []) {
+    if (['liked_play', 'liked_add', 'liked_prev', 'liked_next'].includes(interaction.customId.split(':')[0])) {
+        const [ownerId, value] = args;
+        if (ownerId !== interaction.user.id) return interaction.reply({ content: 'This liked-songs panel belongs to someone else. Run `/liked` to open your own.', flags: MessageFlags.Ephemeral });
+        const tracks = await getLibraryTracks(client, interaction.user.id);
+        const action = interaction.customId.split(':')[0];
+        if (action === 'liked_play' || action === 'liked_add') {
+            const track = tracks.find((item) => item.id === value);
+            if (!track) return interaction.reply({ content: 'That song is no longer in your library. Run `/liked` again.', flags: MessageFlags.Ephemeral });
+            await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+            if (!client.riffy) return interaction.editReply({ content: 'Music is unavailable — Lavalink is not configured.' });
+            if (action === 'liked_play') {
+                const result = await playQuery(client, interaction, track.uri || `${track.title} ${track.author}`);
+                return interaction.editReply({ embeds: [result.embed] });
+            }
+            const result = await addQueryToQueue(client, interaction, track.uri || `${track.title} ${track.author}`);
+            return interaction.editReply({ content: result.started ? `▶ Now playing **${result.track.info.title}**.` : `Added **${result.track.info.title}** to the queue.` });
+        }
+        await interaction.deferUpdate();
+        const page = Math.max(1, Number(value) + (action === 'liked_next' ? 1 : -1));
+        return interaction.editReply(buildLikedPayload(tracks, page, interaction.user.id));
+    }
     const player = getPlayer(client, interaction.guild.id);
     const guildData = getGuildMusicData(interaction.guild.id);
     const customId = interaction.customId;
@@ -146,12 +170,12 @@ async function handleMusicButton(interaction, client) {
 }
 
 export const musicButtonHandler = {
-    async execute(interaction, client) {
+    async execute(interaction, client, args = []) {
         try {
-            if (!client.riffy) {
+            if (!client.riffy && ['liked_play', 'liked_add'].includes(interaction.customId.split(':')[0])) {
                 return replyUserError(interaction, { type: ErrorTypes.CONFIGURATION, message: 'Music is unavailable — Lavalink is not configured.' });
             }
-            await handleMusicButton(interaction, client);
+            await handleMusicButton(interaction, client, args);
         } catch (error) {
             await handleInteractionError(interaction, error, { handler: 'musicButton' });
         }
